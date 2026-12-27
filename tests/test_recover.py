@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
@@ -83,3 +85,17 @@ def test_each_series_keeps_its_own_dispersion():
     p.sales[:20] = steady
     fit, *_ = fit_censored(p)
     assert np.median(fit.size[:20]) > 3 * np.median(fit.size[20:])
+
+
+def test_extreme_discounts_do_not_blow_up_expected_demand():
+    p = panel(n=200)
+    x = np.zeros(p.sales.shape[:2])
+    rng = np.random.default_rng(4)
+    x[rng.random(x.shape) < 0.25] = 0.4
+    x[rng.random(x.shape) < 0.01] = 0.95                       # rare, and no stronger than a discount of 50%
+    p = replace(p, discount=1 - x)
+    lift = np.exp(3.0 * np.minimum(x, 0.5))
+    p.sales[:] = rng.poisson(p.sales * lift[:, :, None])
+    fit, y, *_ = fit_censored(p)
+    rare = x > 0.9
+    assert abs(fit.mean[rare].sum() / y[rare].sum() - 1) < 0.25

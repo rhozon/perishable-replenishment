@@ -1,4 +1,8 @@
-"""Five checks that decide whether the study goes ahead. Writes results/pilot.json."""
+"""Five checks that decide whether the study goes ahead. Writes results/pilot.json.
+
+Series listed in series_seen.json were used while writing the code, including two earlier
+rounds in which check 5 failed. They take no part in checks 4 and 5.
+"""
 
 import json
 import time
@@ -11,8 +15,8 @@ from shelflife.data import OPEN, UNIT, load
 from shelflife.recover import METHODS, recover, sellout_mask
 from shelflife.world import World, calibrate, retailer_replay
 
-SEED = 101
-TUNING_SEED, N = 33, 2000            # the series used while writing the recovery code
+SEED, N = 202, 2000
+SEEN = Path(__file__).with_name("series_seen.json")
 B1_FULL_DAYS, B2_FULL_DAYS = 0.7, 0.4
 OUT = Path(__file__).resolve().parents[1] / "results" / "pilot.json"
 
@@ -47,8 +51,8 @@ def main():
     result["gate3"] = {"share_whole_units": share_whole_units(), "limit": 0.99}
 
     rng = np.random.default_rng(SEED)
-    used = np.random.default_rng(TUNING_SEED).choice(len(share_full), N, replace=False)
-    fresh = np.setdiff1d(np.arange(len(share_full)), used)
+    seen = json.loads(SEEN.read_text())
+    fresh = np.setdiff1d(np.arange(len(share_full)), seen)
     q = p.take(np.sort(rng.choice(fresh, N, replace=False)))
     ok = ~q.out.any(2)
     m, truth = sellout_mask(q, rng, share=float(1 - ok.mean()), only_full=True)
@@ -71,7 +75,7 @@ def main():
     groups = {"B1": np.flatnonzero(share_full >= B1_FULL_DAYS),
               "B2": np.flatnonzero(share_full <= B2_FULL_DAYS)}
     for name, pool in groups.items():
-        g = p.take(np.sort(rng.choice(pool, 1000, replace=False)))
+        g = p.take(np.intersect1d(pool, fresh))
         start = time.perf_counter()
         t = calibrate(g)
         fit_seconds = time.perf_counter() - start
@@ -82,13 +86,14 @@ def main():
         for d in range(90):
             w.step(t.mean[:, d])
         worlds[name] = {
-            "series_available": len(pool), "real": {k: float(v) for k, v in real.items()},
+            "series_available": len(pool), "series_used": len(g.store), "real": {k: float(v) for k, v in real.items()},
             "simulated": {k: float(v) for k, v in simulated.items()},
             "gap": {k: float(simulated[k] / real[k] - 1) for k in real},
+            "days_without_buyers": t.idle,
             "store_shock_variance": t.store_variance,
             "median_own_shock_variance": float(np.median(t.own_variance)),
-            "seconds_calibrate_1000": round(fit_seconds, 2),
-            "seconds_world_1000x90": round(time.perf_counter() - start, 2)}
+            "seconds_calibrate": round(fit_seconds, 2),
+            "seconds_world_90_days": round(time.perf_counter() - start, 2)}
     result["gate5"] = {"limit": 0.10, "worlds": worlds}
     OUT.write_text(json.dumps(result, indent=1) + "\n", encoding="utf-8")
     print(json.dumps(result, indent=1))

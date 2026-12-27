@@ -19,6 +19,7 @@ from scipy.special import gammaln
 
 METHODS = ("R0", "R1", "R2", "R3")
 LAST_HOUR = 0.5      # exposure of the hour in which the shelf empties
+MAX_DISCOUNT = 0.5   # deeper discounts are 1% of days; the exponential effect stops here
 MIN_SHARE = 0.25     # below this share of the day, R1 falls back to the series average
 
 
@@ -103,7 +104,7 @@ def fit_censored(panel, iterations=12):
     e = exposure(panel)
     a = (shape[category][:, panel.holiday.astype(int)] * e).sum(2)
     y = np.where(panel.out, 0, panel.sales).sum(2).astype(float)
-    x = 1.0 - panel.discount
+    x = np.minimum(1.0 - panel.discount, MAX_DISCOUNT)
 
     level = (y.sum(1) + 1.0) / (a.sum(1) + 1.0)
     day, drift = np.ones((k, y.shape[1])), np.ones_like(y)
