@@ -20,11 +20,18 @@ class Truth:
     store: np.ndarray          # (series,) store index
     store_variance: float      # variance of the shock shared by the store
     own_variance: np.ndarray   # (series,) variance of the shock of each series
+    peaks: bool = False        # own shocks as rare busy days instead of gamma
     idle: float = 0.0          # chance of a day without any buyer, beyond what the shocks give
 
     @property
     def n(self):
         return self.mean.shape[0]
+
+    @property
+    def variance(self):
+        """Squared coefficient of variation of daily demand beyond Poisson."""
+        shocks = (1 + self.store_variance) * (1 + self.own_variance)
+        return shocks / (1 - self.idle) - 1.0
 
 
 @dataclass(frozen=True)
@@ -66,7 +73,11 @@ def draw_demand(truth, seed):
     rng = np.random.default_rng(seed)
     n, t = truth.mean.shape
     common = _gamma(rng, truth.store_variance, (truth.store.max() + 1, t))[truth.store]
-    own = _gamma(rng, truth.own_variance[:, None], (n, t))
+    if truth.peaks:            # one day in ten is busy; same mean and variance as the gamma
+        lift = np.minimum(np.sqrt(9.0 * truth.own_variance[:, None]), 9.0)
+        own = np.where(rng.random((n, t)) < 0.1, 1.0 + lift, 1.0 - lift / 9.0)
+    else:
+        own = _gamma(rng, truth.own_variance[:, None], (n, t))
     active = rng.random((n, t)) >= truth.idle
     rate = truth.mean * common * own * active / (1.0 - truth.idle)
     return rng.poisson(rate[:, :, None] * truth.shape)
@@ -81,11 +92,11 @@ def sell(demand, stock):
 
 
 class World:
-    def __init__(self, truth, seed, life=1, newest_first=False):
+    def __init__(self, truth, seed, life=1, newest_first=False, demand=None):
         self.n, self.day, self.life = truth.n, 0, life
         self.newest_first = newest_first
         self.stock = np.zeros((truth.n, life), np.int64)   # column 0 expires first
-        self._demand = draw_demand(truth, seed)
+        self._demand = draw_demand(truth, seed) if demand is None else demand
 
     def step(self, order):
         self.stock[:, -1] += np.maximum(np.rint(order), 0).astype(np.int64)
@@ -101,6 +112,11 @@ class World:
         self.stock[:, -1] = 0
         self.day += 1
         return Seen(sales, out, waste)
+
+    @property
+    def demand(self):
+        """Hourly demand of every day. For scoring only, never for policies."""
+        return self._demand
 
     def true_demand(self):
         """Daily demand of the days already played. For scoring only, never for policies."""
