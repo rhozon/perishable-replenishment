@@ -2,7 +2,8 @@
 
 R0  recorded sales, untouched
 R1  sales divided by the share of the usual day that had stock
-R2  censored gamma-Poisson model, series level shrunk to its category
+R2  censored gamma-Poisson model: level and slow drift per series, day and discount effects
+    per category
 R3  R2 corrected hour by hour with gradient boosting
 
 In R2 the day has a gamma shock G and hourly demand is Poisson(rate x G). Whether the shelf
@@ -32,7 +33,8 @@ class Censored:
     level: np.ndarray       # (series,) units on a neutral day
     day: np.ndarray         # (category, day)
     slope: np.ndarray       # (category,) log effect of a discount of 100%
-    size: np.ndarray        # (category,) gamma shape of the day shock
+    drift: np.ndarray       # (series, day) slow change of the level
+    size: np.ndarray        # (series,) gamma shape of the day shock
     shape: np.ndarray       # (category, holiday, hour) share of the day's demand
     category: np.ndarray    # (series,) index into the arrays above
     mean: np.ndarray        # (series, day) expected demand
@@ -63,14 +65,29 @@ def exposure(panel):
 SIZES = np.geomspace(0.5, 100.0, 24)
 
 
-def _size_by_likelihood(y, m, category, k):
-    """Shape of the day shock, by likelihood: moments are biased when busy days are cut."""
-    score = np.empty((len(SIZES), k))
+def _size_by_likelihood(y, m, category, k, prior_days=30.0):
+    """Shape of the day shock, by likelihood: moments are biased when busy days are cut.
+
+    Each series has its own, with the category counting as prior_days days of evidence.
+    """
+    used = m > 0
     log_m = np.log(np.maximum(m, 1e-9))
+    own = np.empty((len(SIZES), len(y)))
     for i, r in enumerate(SIZES):
         ll = gammaln(r + y) - gammaln(r) + r * np.log(r) + y * log_m - (r + y) * np.log(r + m)
-        score[i] = _by_category(np.where(m > 0, ll, 0.0).sum(1), category, k)
-    return SIZES[score.argmax(0)]
+        own[i] = np.where(used, ll, 0.0).sum(1)
+    days = np.maximum(_by_category(used.sum(1).astype(float), category, k), 1.0)
+    group = np.stack([_by_category(s, category, k) for s in own]) / days
+    return SIZES[(own + prior_days * group[:, category]).argmax(0)]
+
+
+def _smooth_ratio(ratio, weight, width=5.0, prior_days=2.0):
+    """Local average of ratio over about two weeks, pulled to one when there is little data."""
+    t = np.arange(ratio.shape[1])
+    kernel = np.exp(-0.5 * ((t[:, None] - t) / width) ** 2)
+    typical = weight.sum(1, keepdims=True) / np.maximum((weight > 0).sum(1, keepdims=True), 1)
+    prior = prior_days * typical + 1e-6
+    return ((ratio * weight) @ kernel + prior) / (weight @ kernel + prior)
 
 
 def _by_category(values, category, k):
@@ -79,51 +96,52 @@ def _by_category(values, category, k):
     return out
 
 
-def fit_censored(panel, iterations=12, prior_days=3.0):
+def fit_censored(panel, iterations=12):
     _, category = np.unique(panel.cat1, return_inverse=True)
     k = category.max() + 1
     shape = day_shape(panel, category, k)
     e = exposure(panel)
-    hourly = shape[category][:, panel.holiday.astype(int)]
-    a = (hourly * e).sum(2)
+    a = (shape[category][:, panel.holiday.astype(int)] * e).sum(2)
     y = np.where(panel.out, 0, panel.sales).sum(2).astype(float)
     x = 1.0 - panel.discount
 
     level = (y.sum(1) + 1.0) / (a.sum(1) + 1.0)
-    day = np.ones((k, y.shape[1]))
-    slope, size = np.zeros(k), np.full(k, 4.0)
+    day, drift = np.ones((k, y.shape[1])), np.ones_like(y)
+    slope, size = np.zeros(k), np.full(len(y), 4.0)
+
+    def expected(level, drift, day, slope):
+        return level[:, None] * drift * day[category] * np.exp(slope[category][:, None] * x)
+
+    def compare(mean):
+        """Sales over expectation, and how much each day says about it."""
+        m = mean * a
+        return (np.where(m > 0, y / np.maximum(m, 1e-9), 1.0), m / (1.0 + m / size[:, None]))
+
+    # Each effect is re-estimated from scratch given the others, so its pull towards one
+    # is applied once and does not fade as the loop goes on.
     for _ in range(iterations):
-        mean = level[:, None] * day[category] * np.exp(slope[category][:, None] * x)
-        m = mean * a
-        r = size[category][:, None]
-        w = (r + y) / (r + m)                      # posterior mean of the day shock
-        wm = m / (1.0 + m / r)                     # information carried by each day
-        ratio = np.where(m > 0, y / np.maximum(m, 1e-9), 1.0)
-        # day effect of the category, then discount slope (one Newton step), then level
-        num, den = _by_category(ratio * wm, category, k), _by_category(wm, category, k)
-        step = (num + 20.0) / (den + 20.0)
-        day *= step
-        ratio = ratio / step[category]
-        center = _by_category((wm * x).sum(1), category, k) / np.maximum(
-            _by_category(wm.sum(1), category, k), 1e-9)
+        ratio, w = compare(expected(level, drift, np.ones_like(day), slope))
+        day = (_by_category(ratio * w, category, k) + 20.0) / (_by_category(w, category, k) + 20.0)
+        scale = day.mean(1)
+        day, level = day / scale[:, None], level * scale[category]
+
+        ratio, w = compare(expected(level, drift, day, slope))
+        center = _by_category((w * x).sum(1), category, k) / np.maximum(
+            _by_category(w.sum(1), category, k), 1e-9)
         xc = x - center[category][:, None]
-        grad = _by_category((wm * (ratio - 1.0) * xc).sum(1), category, k)
-        hess = _by_category((wm * xc * xc).sum(1), category, k) + 1.0
+        grad = _by_category((w * (ratio - 1.0) * xc).sum(1), category, k)
+        hess = _by_category((w * xc * xc).sum(1), category, k) + 1.0
         slope = np.clip(slope + np.clip(grad / hess, -1, 1), 0.0, 6.0)
-        scale = day.mean(1, keepdims=True)
-        day /= scale
-        level = level * scale[category, 0]
-        mean = level[:, None] * day[category] * np.exp(slope[category][:, None] * x)
-        m = mean * a
-        wm = m / (1.0 + m / r)
-        ratio = np.where(m > 0, y / np.maximum(m, 1e-9), 1.0)
-        typical = wm.sum(1) / np.maximum((a > 0).sum(1), 1)
-        weight = wm.sum(1)
-        level *= ((ratio * wm).sum(1) + prior_days * typical + 1e-6) / (
-            weight + prior_days * typical + 1e-6)
-        mean = level[:, None] * day[category] * np.exp(slope[category][:, None] * x)
-        size = _size_by_likelihood(y, mean * a, category, k)
-    return Censored(level, day, slope, size, shape, category, mean), y, a, e
+
+        ratio, w = compare(expected(level, drift, day, slope))
+        level = level * ((ratio * w).sum(1) + 1e-6) / (w.sum(1) + 1e-6)
+
+        ratio, w = compare(expected(level, np.ones_like(drift), day, slope))
+        drift = _smooth_ratio(ratio, w)
+
+        size = _size_by_likelihood(y, expected(level, drift, day, slope) * a, category, k)
+    mean = expected(level, drift, day, slope)
+    return Censored(level, day, slope, drift, size, shape, category, mean), y, a, e
 
 
 def _boosted_rate(panel, fit, y, a, e, seed=0, max_rows=1_500_000):
@@ -131,7 +149,7 @@ def _boosted_rate(panel, fit, y, a, e, seed=0, max_rows=1_500_000):
 
     n, t, h = panel.sales.shape
     hourly = fit.shape[fit.category][:, panel.holiday.astype(int)] * fit.mean[:, :, None]
-    r = fit.size[fit.category][:, None, None]
+    r = fit.size[:, None, None]
     # Only hours before the current one: later hours would reveal that the shelf is about to
     # empty, and the hours just before that happens are the busiest of the day.
     sold, due = np.where(panel.out, 0, panel.sales), hourly * e
@@ -176,7 +194,7 @@ def recover(panel, method):
     fit, y, a, e = fit_censored(panel)
     if method == "R2":
         hourly = fit.shape[fit.category][:, panel.holiday.astype(int)] * fit.mean[:, :, None]
-        r = fit.size[fit.category][:, None]
+        r = fit.size[:, None]
         hourly = hourly * ((r + y) / (r + fit.mean * a))[:, :, None]
     elif method == "R3":
         hourly = _boosted_rate(panel, fit, y, a, e)

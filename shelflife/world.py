@@ -46,10 +46,9 @@ def calibrate(panel):
     np.add.at(count, store, usable.astype(float))
     pairs = (count * (count - 1)).sum()
     shared = max((total**2 - square).sum() / pairs, 0.0) if pairs else 0.0
-    whole = 1.0 / fit.size[fit.category]
-    shared = min(shared, 0.9 * whole.min())
+    own = np.maximum(1.0 / fit.size - shared, 0.0)
     return Truth(mean=fit.mean, shape=fit.shape[fit.category][:, panel.holiday.astype(int)],
-                 store=store, store_variance=shared, own_variance=whole - shared)
+                 store=store, store_variance=shared, own_variance=own)
 
 
 def _gamma(rng, variance, size):
@@ -112,14 +111,14 @@ def retailer_replay(truth, panel, seed, spreads=(0.2, 0.4, 0.6, 0.8, 1.0)):
 
     The real orders are unknown. Daily stock is expected demand times a factor with one
     level per series, chosen to give that series its own stockout rate, and a spread shared
-    by all, chosen to give the share of days with any stockout. Days with no stock at all
-    are drawn at the real rate.
+    by all, chosen to give the share of days with any stockout. Days when the real store had
+    no stock at all, often weeks before a product launch, stay without stock.
     """
     rng = np.random.default_rng(seed + 10_000)
     demand = draw_demand(truth, seed)
     n, t, _ = demand.shape
     target = panel.out.mean((1, 2))
-    empty = rng.random((n, t)) < panel.out.all(2).mean(1, keepdims=True)
+    empty = panel.out.all(2)
     z = rng.standard_normal((n, t))
     best = None
     for spread in spreads:

@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 from shelflife.data import HOURS, Panel
-from shelflife.recover import METHODS, recover, sellout_mask
+from shelflife.recover import METHODS, fit_censored, recover, sellout_mask
 
 
 def panel(rate=1.0, n=60, days=60, seed=0):
@@ -66,3 +66,20 @@ def test_day_without_any_stock_is_flagged_and_filled():
 def test_boosted_model_does_not_learn_from_the_burst_before_an_empty_shelf():
     m, truth = sellout_mask(panel(n=400), np.random.default_rng(1), share=0.5)
     assert abs(recover(m, "R3").demand.sum() / truth.sum() - 1) < 0.05
+
+
+def test_level_follows_a_change_of_regime():
+    p = panel(n=100)
+    p.sales[0, 30:] *= 8
+    fit, *_ = fit_censored(p)
+    before, after = p.sales[0, :20].sum(1).mean(), p.sales[0, 40:].sum(1).mean()
+    assert abs(fit.mean[0, :20].mean() / before - 1) < 0.2
+    assert abs(fit.mean[0, 40:].mean() / after - 1) < 0.2
+
+
+def test_each_series_keeps_its_own_dispersion():
+    p = panel(n=100, days=90)
+    steady = np.random.default_rng(3).poisson(2.0, p.sales[:20].shape)
+    p.sales[:20] = steady
+    fit, *_ = fit_censored(p)
+    assert np.median(fit.size[:20]) > 3 * np.median(fit.size[20:])
