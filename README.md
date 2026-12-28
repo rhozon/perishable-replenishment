@@ -21,6 +21,9 @@ Cost per 100 units of demand, with one wasted unit worth 1:
 | Model accounting for stockouts | 25.5 | 13.2 |
 | Knows true demand, same way of ordering | 17.6 | 5.7 |
 
+- Only the hand rule has a tuned margin above. With the best margin for each model too, accounting for
+  stockouts costs 6% less (almost always in stock) and 54% less (often out of stock) than ignoring them,
+  instead of 22% and 79% (`results/checks.json`).
 - With constant demand, orders spiral down in one of the five settings tested (a lost sale costs as much
   as a wasted unit, one-day product): 47% of the ideal order after 25 weeks.
 - A backtest that takes recorded sales as demand picks the wrong rule in most draws in 9 of 18 settings.
@@ -50,6 +53,7 @@ python scripts/pilot.py              # checks on the data and on the simulated s
 python scripts/study.py margins      # hand rule tuned on development series
 python scripts/study.py run 5        # 190 scenarios, about an hour; can be resumed
 python scripts/study.py collect      # results/study.json
+python scripts/checks.py tune 5       # then run 5, and collect: margins for the model rules
 python scripts/forecasts.py origins  # then hidden, and final (runs only once)
 python scripts/export_app.py         # app/data.json
 ```
