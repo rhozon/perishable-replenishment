@@ -29,7 +29,9 @@ def stock_target(forecast, day, life, ratio):
     One more unit avoids a lost sale if today's demand exceeds the stock, and is wasted if
     demand until it expires does not reach it. The target is where both costs meet. Later
     orders do not enter: they arrive before opening and leave the shelf after older units.
-    For a one-day product this is the ratio / (ratio + 1) quantile.
+    For a one-day product this is the ratio / (ratio + 1) quantile. For longer lives it is an
+    approximation that stocks a little too little: units already on the shelf expire sooner,
+    so part of the waste it counts would have been sold. `scale` in Policy corrects for that.
     """
     m, v = forecast.mean[:, day], forecast.variance[:, day]
     mean, variance = (x[:, day:day + life] for x in (forecast.mean, forecast.variance))
@@ -40,11 +42,11 @@ def stock_target(forecast, day, life, ratio):
 
 
 class Policy:
-    def __init__(self, name, ratio, life, truth=None, margin=0.1):
+    def __init__(self, name, ratio, life, truth=None, margin=0.1, scale=1.0):
         if name not in NAMES:
             raise ValueError(name)
         self.name, self.ratio, self.life, self.truth = name, ratio, life, truth
-        self.margin, self.forecast = margin, None
+        self.margin, self.scale, self.forecast = margin, scale, None
 
     def retrain(self, history, days, calendar):
         """Learn from the days in history and look at the calendar of the days ahead."""
@@ -77,4 +79,4 @@ class Policy:
             probing = (np.arange(len(y)) + day) % PROBE_EVERY == 0
             more = stock_target(self.forecast, ahead, self.life, 4 * self.ratio)
             y = np.where(probing, more, y)
-        return y
+        return y if self.scale == 1 else np.ceil(self.scale * y - 1e-9)

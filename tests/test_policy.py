@@ -11,6 +11,7 @@ from shelflife.loop import WARM, calibrated, run_loop, stable
 from shelflife.policy import NAMES, Policy, stock_target
 from shelflife.recover import sellout_mask
 from shelflife.world import calibrate, draw_demand
+from scripts.forecasts import predict
 from tests.test_recover import panel
 
 
@@ -37,15 +38,15 @@ def test_quantiles_do_not_cross():
                               for m, v in ((0.2, 1.5), (3.0, 0.3), (80.0, 0.05))]]
 
 
-@pytest.mark.parametrize("use_flag", [True, False])
-def test_forecast_does_not_see_the_future(use_flag):
-    p = panel(days=60)
-    changed = replace(p, sales=p.sales.copy())
-    changed.sales[:, 40:] = 999
-    days = slice(40, 47)
-    a, b = (model_forecast(x.days(0, 40), *coming(x, days), use_flag=use_flag)
-            for x in (p, changed))
-    assert (a.mean == b.mean).all() and (a.variance == b.variance).all()
+def test_study_forecasts_do_not_see_the_future():
+    """The whole panel is handed over, as in the study; later sales and stockouts change."""
+    p = panel(n=80, days=70)
+    changed = replace(p, sales=p.sales.copy(), out=p.out.copy())
+    changed.sales[:, 63:] = 999
+    changed.out[:, 63:] = True
+    a, b = (predict(x, 63) for x in (p, changed))
+    assert set(a) >= {"censored_model", "model_ignoring_stockouts", "daily_flag", "boosted"}
+    assert all((a[k] == b[k]).all() for k in a)
 
 
 def test_the_flag_changes_nothing_when_nothing_ran_out():
@@ -143,6 +144,35 @@ def test_busy_day_world_has_the_same_mean_and_variance(setting):
             for x in (False, True))
     assert abs(b.mean() / a.mean() - 1) < 0.03
     assert abs(b.var(1).mean() / a.var(1).mean() - 1) < 0.1
+
+
+@pytest.mark.parametrize("name", [k for k in NAMES if k != "T"])
+def test_orders_do_not_depend_on_what_happens_later(setting, name):
+    """Different demand from day 45 on: orders up to that day, included, are the same."""
+    demand = draw_demand(setting.truth, 5)
+    later = demand.copy()
+    later[:, 45:] = 3 * later[:, 45:] + 1
+    a, b = (run_loop(setting, name, 5, demand=x) for x in (demand, later))
+    same = 45 - WARM + 1
+    assert (a.order[:, :same] == b.order[:, :same]).all()
+    assert (a.order[:, same:] != b.order[:, same:]).any()
+
+
+def test_live_score_needs_the_cost_of_a_lost_sale():
+    """More sales and more waste: better when a lost sale is dear, whatever plain counts say."""
+    class Result:
+        def __init__(self, sold, wasted):
+            self.sales, self.waste = np.array([sold]), np.array([wasted])
+            self.demand = np.array([100.0])
+    careful, generous = Result(90.0, 2.0), Result(95.0, 10.0)
+    assert careful.sales.sum() - careful.waste.sum() > generous.sales.sum() - generous.waste.sum()
+    assert recorded_margin(generous, 3.0) > recorded_margin(careful, 3.0)
+    assert cost(generous, 3.0) < cost(careful, 3.0)
+
+
+def test_scale_multiplies_the_target(setting):
+    a, b = (run_loop(setting, "T", 5, scale=s) for s in (1.0, 1.5))
+    assert (b.target == np.ceil(1.5 * a.target)).all()
 
 
 def test_unknown_policy_is_refused():

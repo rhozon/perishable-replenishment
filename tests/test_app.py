@@ -67,8 +67,29 @@ def test_expected_waste_and_lost_sales():
     assert np.isclose(got["short"], (np.maximum(x - 12, 0) * p).sum())
 
 
-def read(text, order="dmy"):
-    return node(f"C.readTable(d,{json.dumps(order)})", text)
+def read(text, order="dmy", decimal=","):
+    return node(f"C.readTable(d,{json.dumps(order)},{json.dumps(decimal)})", text)
+
+
+def units(values, decimal):
+    text = "\n".join(f"2026-01-{i + 1:02d};A;{v};no" for i, v in enumerate(values))
+    r = read(text, decimal=decimal)
+    return [d["sold"] for d in r["products"]["p:A"]["days"].values()], r
+
+
+@pytest.mark.parametrize("values,decimal,expected", [
+    (["1.234", "900"], ",", [1234, 900]),            # Brazil: thousands
+    (["1,234", "900"], ".", [1234, 900]),            # United States: thousands
+    (["1.234", "12.5"], ",", [1.234, 12.5]),         # another number shows the decimal point
+    (["1.234", "12,5"], ".", [1234, 12.5]),
+    (["1.234.567", "2.000"], ".", [1234567, 2000]),
+    (["1.234,5", "0.400"], ",", [1234.5, 0.4]),
+])
+def test_thousands_and_decimals(values, decimal, expected):
+    got, r = units(values, decimal)
+    assert got == expected
+    assert r["unclear"] == sum(v in ("1.234", "1,234", "2.000") for v in values)
+    assert r["rounded"] == sum(v % 1 > 0 for v in expected)
 
 
 def test_file_from_a_brazilian_spreadsheet():
@@ -103,7 +124,7 @@ def test_names_that_are_words_of_the_language():
 
 def history(days, sold=10, step=1, short="no"):
     start = np.datetime64("2026-01-01")
-    return "\n".join(f"{start + i * step};A;{sold + i % 3};{short}" for i in range(days))
+    return "\n".join(f"{start + np.timedelta64(i * step, 'D')};A;{sold + i % 3};{short}" for i in range(days))
 
 
 def suggest(text):
@@ -118,6 +139,49 @@ def test_no_suggestion_without_enough_history():
     assert suggest(history(28, short="yes"))["problem"] == "mostly_short"
 
 
+def table(rows, extra=""):
+    return node(f"(r=>Object.values(r.products).map(p=>C.suggest(p,3,2,r.last{extra})))"
+                '(C.readTable(d,"dmy"))', "\n".join(rows))
+
+
+def days(n, name="A", sold=10, start="2026-01-01", step=1, flag="no"):
+    return [f"{np.datetime64(start) + np.timedelta64(i, 'D')};{name};{sold};{flag}" for i in range(0, n * step, step)]
+
+
+def test_days_without_a_line_can_mean_nothing_was_sold():
+    rows = days(28, step=2) + days(1, start="2026-02-26")
+    ignored, zero = table(rows)[0], table(rows, ",true")[0]
+    assert ignored["missing"] > 20 and zero["missing"] == 0
+    assert zero["demand"] < 0.7 * ignored["demand"]
+
+
+def test_all_suggestions_are_for_the_day_after_the_file_ends():
+    current, late, old = table(days(40) + days(37, "B") + days(30, "C"))
+    assert current["next"] == late["next"]
+    assert old["problem"] == "ended" and "target" not in old
+
+
+def test_a_product_with_many_unread_lines_gets_no_suggestion():
+    rows = days(60)
+    assert "problem" not in table(rows)[0]
+    broken = [r.replace(";no", ";n\ufffdo") if i % 4 else r for i, r in enumerate(rows)]
+    assert table(broken)[0]["problem"] == "unread"
+
+
+def test_absurd_amounts_are_refused():
+    assert table(days(30, sold=5_000_000))[0]["problem"] == "large"
+
+
+def test_unreadable_first_line_is_reported_unless_it_is_a_header():
+    assert read("2026/10/01;A;x;no\n2026/10/02;A;3;no")["bad"] == [1]
+    assert read("date;product;units;ran out\n2026/10/02;A;3;")["bad"] == []
+    assert read("2026/10/02;A;3;")["blank"] == 1
+
+
 def test_the_app_never_touches_the_network_with_a_file():
-    code = (APP / "core.js").read_text(encoding="utf-8")
-    assert not re.search(r"fetch|XMLHttpRequest|sendBeacon|WebSocket|localStorage", code)
+    network = r"fetch\(|XMLHttpRequest|sendBeacon|WebSocket|localStorage|new Image|\.src\b"
+    core, page = ((APP / f).read_text(encoding="utf-8") for f in ("core.js", "sim.js"))
+    assert not re.search(network, core)
+    # The page loads the study's results once, by GET, and nothing else.
+    assert re.findall(network, page) == ["fetch("]
+    assert 'fetch(root.getAttribute("data-src")).then' in page

@@ -175,7 +175,8 @@ def collect():
                **{f: {p: np.mean(v, 0).round(4).tolist() for p, v in table(f).items()}
                   for f in ("target_vs_best", "service_by_week")}}
         if "backtest" in runs[0]["policies"]["P1"]:
-            judged = [p for p in policies if p != "T"]
+            # P3 differs from P2 by less than 1%, so which of the two wins says nothing.
+            judged = [p for p in policies if p not in ("T", "P3")]
             row["judges"] = {}
             for judge in ("backtest", "backtest_full_days"):
                 scores = table(judge)

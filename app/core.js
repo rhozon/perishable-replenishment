@@ -129,14 +129,25 @@
     return out;
   }
 
-  function parseNumber(text) {
+  /* 1.234 or 1,234: thousands in one country, decimals in the other. */
+  function unclear(s) { return /^-?[1-9]\d{0,2}[.,]\d{3}$/.test(s); }
+
+  /* The decimal mark a number shows by itself, or "" when it shows none. */
+  function decimalOf(text) {
+    var s = String(text).replace(/\s/g, ""), marks = s.replace(/[^.,]/g, "");
+    if (!marks || unclear(s)) return "";
+    var last = marks[marks.length - 1], other = last === "." ? "," : ".";
+    if (marks.length > 1 && marks.indexOf(other) < 0) return other;   // 1.234.567
+    return last;
+  }
+
+  /* decimal: the mark to assume when the number alone does not tell. */
+  function parseNumber(text, decimal) {
     var s = String(text).replace(/\s/g, "");
-    if (!/^-?[\d.,]+$/.test(s)) return NaN;
-    var comma = s.lastIndexOf(","), dot = s.lastIndexOf(".");
-    if (comma >= 0 && dot >= 0) {
-      s = comma > dot ? s.replace(/\./g, "").replace(",", ".") : s.replace(/,/g, "");
-    } else if (comma >= 0) s = s.replace(",", ".");
-    return s === "" ? NaN : Number(s);
+    if (!/^-?[\d.,]*\d[\d.,]*$/.test(s)) return NaN;
+    var mark = decimalOf(s) || decimal || ".";
+    s = s.split(mark === "," ? "." : ",").join("").replace(mark, ".");
+    return Number(s);
   }
 
   function parseFlag(text) {
@@ -148,7 +159,7 @@
 
   /* Days since 1970, or NaN. order is "dmy" or "mdy" for dates with slashes. */
   function parseDate(text, order) {
-    var m = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(text), y, mo, d;
+    var m = /^(\d{4})[-\/](\d{1,2})[-\/](\d{1,2})/.exec(text), y, mo, d;
     if (m) { y = +m[1]; mo = +m[2]; d = +m[3]; } else {
       m = /^(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{4}|\d{2})$/.exec(text);
       if (!m) return NaN;
@@ -160,52 +171,76 @@
     return date.getUTCMonth() === mo - 1 && date.getUTCDate() === d ? date.getTime() / 864e5 : NaN;
   }
 
-  /* Columns: date, product, units sold, ran out. Repeated days are added up. */
-  function readTable(text, order) {
+  /* Columns: date, product, units sold, ran out. Repeated days are added up. decimal is the
+     mark assumed for numbers like 1.234 when no other number in the file settles it. */
+  function readTable(text, order, decimal) {
     var lines = text.replace(/^\uFEFF/, "").split(/\r\n|\n|\r/)
       .filter(function (l) { return l.replace(/[;,\t\s]/g, "") !== ""; });
-    var result = { products: {}, bad: [], repeated: 0, rounded: 0, order: order };
+    var result = { products: {}, bad: [], repeated: 0, rounded: 0, unclear: 0, blank: 0,
+      last: -Infinity, order: order, decimal: decimal || "." };
     if (!lines.length) return result;
     var sep = [";", "\t", ","].filter(function (s) { return splitLine(lines[0], s).length >= 4; })[0];
     if (!sep) { result.bad.push(1); return result; }
     var rows = lines.map(function (l) { return splitLine(l, sep); });
-    var start = isNaN(parseNumber(rows[0][2])) ? 1 : 0;
+    var start = isNaN(parseNumber(rows[0][2])) && isNaN(parseDate(rows[0][0], order)) ? 1 : 0;
     // A first number above 12 settles the order of day and month for the whole file.
     rows.slice(start).forEach(function (r) {
       var m = /^(\d{1,2})[\/.\-](\d{1,2})[\/.\-]\d/.exec(r[0]);
       if (m && +m[1] > 12) result.order = "dmy";
       if (m && +m[2] > 12) result.order = "mdy";
+      result.decimal = decimalOf(r[2] || "") || result.decimal;
     });
     for (var i = start; i < rows.length; i++) {
-      var r = rows[i], day = parseDate(r[0], result.order), units = parseNumber(r[2]);
+      var r = rows[i], day = parseDate(r[0], result.order), units = parseNumber(r[2], result.decimal);
       var flag = r.length > 3 ? parseFlag(r[3]) : null;
+      var key = "p:" + r[1], item = result.products[key];
+      if (r[1] && !item) item = result.products[key] = { name: r[1], days: {}, rows: 0, unread: 0 };
+      if (item) item.rows++;
       if (isNaN(day) || !r[1] || isNaN(units) || units < 0 || flag === null) {
         result.bad.push(i + 1);
+        if (item) item.unread++;
         continue;
       }
-      var key = "p:" + r[1], item = result.products[key];
-      if (!item) item = result.products[key] = { name: r[1], days: {} };
+      if (unclear(r[2].replace(/\s/g, ""))) result.unclear++;
+      if (units % 1) result.rounded++;
+      if (r[3] === "") result.blank++;
+      result.last = Math.max(result.last, day);
       if (item.days[day]) result.repeated++;
       var kept = item.days[day] || (item.days[day] = { sold: 0, short: false });
       kept.sold += units;
       kept.short = kept.short || flag;
     }
+    Object.keys(result.products).forEach(function (k) {
+      if (result.products[k].unread === result.products[k].rows) delete result.products[k];
+    });
     return result;
   }
 
-  var MIN_DAYS = 28;
+  var MIN_DAYS = 28, MAX_UNITS = 1e5;
 
-  /* Stock to have at opening on the day after the last one in the file. */
-  function suggest(item, ratio, life) {
+  /* Stock to have at opening on the day after the last one in the file (`last`).
+     With zero true, a day without a row is a day that sold nothing. */
+  function suggest(item, ratio, life, last, zero) {
     var days = Object.keys(item.days).map(Number).sort(function (a, b) { return a - b; });
-    var out = { name: item.name, days: days.length };
+    var out = { name: item.name, days: days.length }, end = days[days.length - 1];
+    if (last === undefined) last = end;
+    if (item.unread > 0.05 * item.rows) { out.problem = "unread"; return out; }
+    if (last - end > 7) { out.problem = "ended"; return out; }
+    var known = item.days;
+    if (zero && last - days[0] < 5000) {
+      known = {};
+      for (var day = days[0]; day <= last; day++) known[day] = item.days[day] || { sold: 0, short: false };
+      days = Object.keys(known).map(Number).sort(function (a, b) { return a - b; });
+    }
     if (days.length < MIN_DAYS) { out.problem = "short"; return out; }
     days = days.slice(-MIN_DAYS);
-    var next = days[MIN_DAYS - 1] + 1, ahead = [], i;
-    if (next - days[0] > 2 * MIN_DAYS) { out.problem = "gaps"; return out; }
+    var next = last + 1, ahead = [], i;
+    out.missing = next - days[0] - MIN_DAYS;
+    if (out.missing > MIN_DAYS) { out.problem = "gaps"; return out; }
     for (i = 0; i < life; i++) ahead.push(weekday(next + i));
-    var sold = days.map(function (d) { return Math.round(item.days[d].sold); });
-    var short = days.map(function (d) { return item.days[d].short; });
+    var sold = days.map(function (d) { return Math.round(known[d].sold); });
+    if (Math.max.apply(null, sold) > MAX_UNITS) { out.problem = "large"; return out; }
+    var short = days.map(function (d) { return known[d].short; });
     var f = flagForecast(sold, short, days.map(weekday), ahead);
     var same = f.mean.map(function () { return f.variance; });
     function target(k) {

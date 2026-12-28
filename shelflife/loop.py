@@ -71,7 +71,7 @@ def record(setting, seed, spread=0.4):
 
 
 def run_loop(setting, name, seed, ratio=3.0, life=2, retrain_every=7, newest_first=False,
-             backtest=False, log=None, demand=None, margin=0.1):
+             backtest=False, log=None, demand=None, margin=0.1, scale=1.0):
     """Play one policy from day WARM to the end.
 
     With backtest True the policy learns from the store's log instead of its own results and
@@ -87,7 +87,7 @@ def run_loop(setting, name, seed, ratio=3.0, life=2, retrain_every=7, newest_fir
         sales[:, :WARM], out[:, :WARM] = log_sales[:, :WARM], log_out[:, :WARM]
     world = World(truth, seed, life=life, newest_first=newest_first, demand=demand)
     world.day = WARM
-    policy = Policy(name, ratio, life, truth, margin)
+    policy = Policy(name, ratio, life, truth, margin, scale)
     kept = {k: np.zeros((n, days - WARM)) for k in ("target", "order", "sales", "waste", "out")}
     known_days = np.minimum(np.arange(days + retrain_every + life), days - 1)
 
